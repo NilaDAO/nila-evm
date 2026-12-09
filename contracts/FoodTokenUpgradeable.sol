@@ -138,11 +138,20 @@ contract FoodTokenUpgradeable is
     // made by setCropType). A batch of a union's own (union_ != 0) needs no entry: its leaders may always mint.
     mapping(address => bool) public leaderMintUnions;
 
+    // ── intercrops (9 Dec 2026, executive decision; appended — storage layout) ──
+    // A field held by a crop may take ONE shorter crop at a time, sown with it and harvested before it (groundnut
+    // under sugarcane): its own token, its own crop agreement. Mint and burn rules as any token; the field is busy
+    // for intercrops until fieldInterBusyUntil, for crops until max(fieldBusyUntil, fieldInterBusyUntil).
+    // title => field bit (1–127) => the intercrop's harvest (unix ts)
+    mapping(uint32 => mapping(uint8 => uint32)) public fieldInterBusyUntil;
+    mapping(uint256 => bool) public intercropToken;
+
     // ================================================================
     //  EVENTS
     // ================================================================
 
     event LeaderMintUnionSet(address indexed union_, bool on);
+    event IntercropMinted(uint256 indexed tokenId);
     event CropShareMintedByLeader(uint256 indexed tokenId, address indexed union_, address indexed leader, address farmer);
     event BatchCreated(uint256 indexed batchId, address indexed union_, uint16 indexed cropCode, uint16 varietyCode, address buyer);
     event BatchArchived(uint256 indexed batchId);
@@ -518,19 +527,10 @@ contract FoodTokenUpgradeable is
         // Crop family and variety are each 3-digit (0–999) to fit the 6-digit codex
         if (b.cropCode > 999 || farmerVarietyCode > 999) revert InvalidCropCode();
 
-        // A field is free from the harvest date of the token that holds it (P1).
-        if (fieldsBitmask == 1) {
-            // The entire property: every field must be free.
-            for (uint8 i = 0; i < 128; i++) {
-                if (sosDate < fieldBusyUntil[landTitleId][i]) revert FieldAlreadyClaimed();
-            }
-        } else {
-            if (sosDate < fieldBusyUntil[landTitleId][0]) revert EntirePropertyClaimed();
-            for (uint8 i = 1; i < 128; i++) {
-                if ((fieldsBitmask >> i) & 1 == 1 && sosDate < fieldBusyUntil[landTitleId][i])
-                    revert FieldAlreadyClaimed();
-            }
-        }
+        // A field is free from the harvest date of the token that holds it (P1). 9 Dec: a field held by a crop
+        // takes an intercrop (its own token) when it is harvested by that crop's harvest and no other intercrop is
+        // on the field then; every field of the token must then be such a field.
+        bool inter = _checkFields(landTitleId, fieldsBitmask, sosDate, harvestDate);
 
         // Combined 6-digit crop codex: cropFamily*1000 + variety. SOS is packed into the
         // tokenId itself (no separate mapping); the id is fully self-describing.
@@ -545,8 +545,16 @@ contract FoodTokenUpgradeable is
 
         // The live app may send no harvest date (0) or one from the previous cycle: the
         // field is then held until the oracle reports the harvest.
-        _claimFields(landTitleId, fieldsBitmask,
-            harvestDate > sosDate ? harvestDate : HELD_UNTIL_REPORTED);
+        if (inter) {
+            intercropToken[tokenId] = true;
+            for (uint8 i = 1; i < 128; i++) {
+                if ((fieldsBitmask >> i) & 1 == 1) fieldInterBusyUntil[landTitleId][i] = harvestDate;
+            }
+            emit IntercropMinted(tokenId);
+        } else {
+            _claimFields(landTitleId, fieldsBitmask,
+                harvestDate > sosDate ? harvestDate : HELD_UNTIL_REPORTED);
+        }
         landTitleTokens[landTitleId].push(tokenId);
 
         b.claimedQtyKg += quantity;
@@ -556,6 +564,38 @@ contract FoodTokenUpgradeable is
         }
 
         emit TokenMinted(tokenId, farmer, batchId, sosDate, quantity);
+    }
+
+    /// @dev True when the token is an intercrop (9 Dec): its fields are held by a crop it is harvested before.
+    ///      Reverts as before when a field is taken.
+    function _checkFields(uint32 landTitleId, uint128 fieldsBitmask, uint32 sosDate, uint32 harvestDate)
+        internal view returns (bool inter)
+    {
+        if (fieldsBitmask == 1) {
+            // The entire property: every field must be free (no intercrop over the whole property).
+            for (uint8 i = 0; i < 128; i++) {
+                if (sosDate < fieldBusyUntil[landTitleId][i] || sosDate < fieldInterBusyUntil[landTitleId][i])
+                    revert FieldAlreadyClaimed();
+            }
+            return false;
+        }
+        if (sosDate < fieldBusyUntil[landTitleId][0]) revert EntirePropertyClaimed();
+        uint8 busy; uint8 n;
+        for (uint8 i = 1; i < 128; i++) {
+            if ((fieldsBitmask >> i) & 1 == 0) continue;
+            n++;
+            if (sosDate < fieldInterBusyUntil[landTitleId][i]) revert FieldAlreadyClaimed();
+            uint32 held = fieldBusyUntil[landTitleId][i];
+            if (sosDate < held) {
+                // Held by a crop with a known harvest: only an intercrop with a known harvest, no later than it. A
+                // field held until the oracle reports (no harvest date) takes nothing.
+                if (held == HELD_UNTIL_REPORTED || harvestDate <= sosDate || harvestDate > held) revert FieldAlreadyClaimed();
+                busy++;
+            }
+        }
+        if (busy == 0) return false;
+        if (busy != n) revert FieldAlreadyClaimed();   // partly on held fields, partly not: refused
+        return true;
     }
 
     // ================================================================
@@ -758,6 +798,14 @@ contract FoodTokenUpgradeable is
         if (fromTs == toTs) return;
         uint32  landTitleId   = uint32(tokenId >> 224);
         uint128 fieldsBitmask = uint128((tokenId >> 20) & ((uint256(1) << 128) - 1));
+        if (intercropToken[tokenId]) {
+            // 9 Dec: an intercrop moves its own claim only.
+            for (uint8 i = 1; i < 128; i++) {
+                if ((fieldsBitmask >> i) & 1 == 1 && fieldInterBusyUntil[landTitleId][i] == fromTs)
+                    fieldInterBusyUntil[landTitleId][i] = toTs;
+            }
+            return;
+        }
         for (uint8 i = 0; i < 128; i++) {
             if ((fieldsBitmask >> i) & 1 == 1 && fieldBusyUntil[landTitleId][i] == fromTs)
                 fieldBusyUntil[landTitleId][i] = toTs;
@@ -771,7 +819,7 @@ contract FoodTokenUpgradeable is
         for (uint256 k = 0; k < tokenIds.length; k++) {
             uint256 id = tokenIds[k];
             uint8 st = tokenStatus(id);
-            if (st == 0 || st == 4) continue;
+            if (st == 0 || st == 4 || intercropToken[id]) continue;
             uint32 eos = tokenHarvestTs(id);
             uint32 sos = uint32(id >> 172);
             if (eos <= sos) eos = HELD_UNTIL_REPORTED; // no usable harvest date: until reported
